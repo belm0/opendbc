@@ -8,7 +8,6 @@
 #define FCA_GIORGIO_EPS_2           0x106U
 #define FCA_GIORGIO_LKA_COMMAND     0x1F6U
 #define FCA_GIORGIO_LKA_COMMAND_2   0x117U
-// TODO: this isn't actually an LKA message on promester, coming from radar ECU
 #define FCA_GIORGIO_LKA_HUD_2       0x547U
 #define FCA_GIORGIO_LKA_HUD_3       0x5A2U
 #define FCA_GIORGIO_ACC_2           0x22AU
@@ -46,7 +45,6 @@ static safety_config fca_giorgio_init(uint16_t param) {
     {FCA_GIORGIO_ACC_BUTTON, 2, 4, .check_relay = false},
   };
 
-  // no quality flag signals are known
   static RxCheck fca_giorgio_rx_checks[] = {
     {.msg = {{FCA_GIORGIO_ACC_2, 2, 8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{FCA_GIORGIO_ABS_1, 0, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
@@ -148,6 +146,7 @@ static bool fca_giorgio_tx_hook(const CANPacket_t *msg) {
     .max_rate_down = 12,
     .driver_torque_allowance = 80,
     .driver_torque_multiplier = 8,
+    // use TorqueMotorLimited if we can find EPS torque or some EPS limit signal?
     .type = TorqueDriverLimited,
   };
 
