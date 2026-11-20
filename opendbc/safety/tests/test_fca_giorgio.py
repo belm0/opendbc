@@ -57,18 +57,33 @@ class TestFcaGiorgio_Safety(common.CarSafetyTest, common.DriverTorqueSteeringSaf
     values = {"LKA_TORQUE": torque, "LKA_ACTIVE": steer_req}
     return self.packer.make_can_msg_safety("LKA_COMMAND", 0, values)
 
+  TORQUES = (0, 5, 6, 12, 22, 10, 0, -2, -6, -12, -22)
+
   def test_lka_command_mirrors_lka_command_2(self):
     self.safety.set_controls_allowed(True)
     self._set_prev_torque(0)
     self._rx(self._torque_driver_msg(0))
-    for torque in (0, 5, 6, 12, 22, 10, 0, -2, -6, -12, -22):
+    for torque in self.TORQUES:
       self.assertTrue(self._tx(self._torque_cmd_msg(torque)))
-      # LKA_COMMAND_2 / 4, rounded either way
+      # anything but LKA_COMMAND_2 / 4 (rounded either way) is blocked, and leaves the copy allowed
       for torque_1 in range(torque // 4 - 2, torque // 4 + 3):
-        self.assertEqual(abs(torque_1 * 4 - torque) <= 2, self._tx(self._torque_cmd_1_msg(torque_1)), f"{torque=} {torque_1=}")
-      # what carcontroller sends is allowed; mismatched LKA_ACTIVE is blocked
-      self.assertTrue(self._tx(self._torque_cmd_1_msg(lka_command_torque(torque))))
+        if abs(torque_1 * 4 - torque) > 2:
+          self.assertFalse(self._tx(self._torque_cmd_1_msg(torque_1)), f"{torque=} {torque_1=}")
       self.assertFalse(self._tx(self._torque_cmd_1_msg(lka_command_torque(torque), steer_req=0)))
+      # what carcontroller sends is allowed, once
+      self.assertTrue(self._tx(self._torque_cmd_1_msg(lka_command_torque(torque))))
+      self.assertFalse(self._tx(self._torque_cmd_1_msg(lka_command_torque(torque))))
+
+  def test_lka_command_rounding(self):
+    # either rounding direction is allowed
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(0)
+    self._rx(self._torque_driver_msg(0))
+    for torque in self.TORQUES:
+      for torque_1 in range(torque // 4 - 2, torque // 4 + 3):
+        if abs(torque_1 * 4 - torque) <= 2:
+          self.assertTrue(self._tx(self._torque_cmd_msg(torque)))
+          self.assertTrue(self._tx(self._torque_cmd_1_msg(torque_1)), f"{torque=} {torque_1=}")
 
   def test_lka_command_zero_after_blocked_lka_command_2(self):
     self.safety.set_controls_allowed(True)
@@ -88,9 +103,6 @@ class TestFcaGiorgio_Safety(common.CarSafetyTest, common.DriverTorqueSteeringSaf
     self.assertTrue(self._tx(self._torque_cmd_1_msg(0, steer_req=0)))
     self.assertFalse(self._tx(self._torque_cmd_1_msg(1, steer_req=0)))
 
-  WINDDOWN_MAX_US = 1500000
-  WINDDOWN_MAX_GAP_US = 50000
-
   def _engage_with_torque(self, torque):
     self.safety.set_controls_allowed(True)
     self._rx(self._torque_driver_msg(0))
@@ -99,6 +111,7 @@ class TestFcaGiorgio_Safety(common.CarSafetyTest, common.DriverTorqueSteeringSaf
 
   def test_winddown_after_disengage(self):
     for sign in (1, -1):
+      self._reset_safety_hooks()
       self.safety.init_tests()
       self._engage_with_torque(sign * 120)
       self.safety.set_controls_allowed(False)
@@ -123,30 +136,28 @@ class TestFcaGiorgio_Safety(common.CarSafetyTest, common.DriverTorqueSteeringSaf
     # blocked frames don't end the winddown (openpilot may send a frame or two before it sees the brake)
     self.assertTrue(self._tx(self._torque_cmd_msg(108)))
 
-  def test_winddown_time_limit(self):
-    for elapsed in (self.WINDDOWN_MAX_US, self.WINDDOWN_MAX_US + 1):
-      self.safety.init_tests()
-      self._engage_with_torque(1200)
-      self.safety.set_controls_allowed(False)
-      # keep frames coming within the gap limit
-      t = 0
-      while t + self.WINDDOWN_MAX_GAP_US < elapsed:
-        t += self.WINDDOWN_MAX_GAP_US
-        self.safety.set_timer(t)
-        self.assertTrue(self._tx(self._torque_cmd_msg(1200)))
-      self.safety.set_timer(elapsed)
-      self.assertEqual(elapsed <= self.WINDDOWN_MAX_US, self._tx(self._torque_cmd_msg(1200)))
+  def test_winddown_limit_over_time(self):
+    # the limit falls from the last torque allowed while engaged, MAX_RATE_DOWN per frame after the slack,
+    # and reaches zero by itself
+    self._engage_with_torque(1200)
+    self.safety.set_controls_allowed(False)
+    frame = 1
+    while True:
+      limit = min(1200, 1200 - self.MAX_RATE_DOWN * (frame - self.WINDDOWN_SLACK_FRAMES))
+      t = frame * self.FRAME_US
+      self.assertFalse(self._tx_frame(t, limit + 1), f"{frame=}")
+      if limit <= 0:
+        break
+      self.assertTrue(self._tx_frame(t, limit), f"{frame=}")
+      frame += 1
+    self.assertEqual(frame, 1200 // self.MAX_RATE_DOWN + self.WINDDOWN_SLACK_FRAMES)
 
-  def test_winddown_gap_limit(self):
-    for gap in (self.WINDDOWN_MAX_GAP_US, self.WINDDOWN_MAX_GAP_US + 1):
-      self.safety.init_tests()
-      self._engage_with_torque(120)
-      self.safety.set_controls_allowed(False)
-      self.safety.set_timer(gap // 2)
-      # a blocked frame doesn't restart the gap timer
-      self.assertFalse(self._tx(self._torque_cmd_msg(132)))
-      self.safety.set_timer(gap)
-      self.assertEqual(gap <= self.WINDDOWN_MAX_GAP_US, self._tx(self._torque_cmd_msg(108)))
+  def test_winddown_tolerates_late_frames(self):
+    # frames up to the slack late (e.g. openpilot stalls), then on schedule again, are still allowed
+    self._engage_with_torque(1200)
+    self.safety.set_controls_allowed(False)
+    for frame, torque in enumerate(range(1188, 0, -self.MAX_RATE_DOWN), start=1 + self.WINDDOWN_SLACK_FRAMES):
+      self.assertTrue(self._tx_frame(frame * self.FRAME_US, torque), f"{torque=}")
 
   def test_no_winddown_after_violation(self):
     self._engage_with_torque(120)
@@ -169,17 +180,89 @@ class TestFcaGiorgio_Safety(common.CarSafetyTest, common.DriverTorqueSteeringSaf
     self.assertFalse(self._tx(self._torque_cmd_msg(132)))
     for torque in range(120, -1, -12):
       self.assertTrue(self._tx(self._torque_cmd_msg(torque)))
-      self.assertTrue(self._tx(self._torque_cmd_1_msg(torque // 4)))
       self.assertFalse(self._tx(self._torque_cmd_1_msg(torque // 4 + 1)))
+      self.assertTrue(self._tx(self._torque_cmd_1_msg(torque // 4)))
 
   def test_reengage_during_winddown(self):
-    self._engage_with_torque(120)
-    self.safety.set_controls_allowed(False)
-    self.assertTrue(self._tx(self._torque_cmd_msg(108)))
+    for sign in (1, -1):
+      self._reset_safety_hooks()
+      self.safety.init_tests()
+      self._engage_with_torque(sign * 120)
+      self.safety.set_controls_allowed(False)
+      self.assertTrue(self._tx(self._torque_cmd_msg(sign * 108)))
+      self.safety.set_controls_allowed(True)
+      # rate limits continue from the last winddown frame
+      self.assertTrue(self._tx(self._torque_cmd_msg(sign * (108 + self.MAX_RATE_UP))))
+      self.assertFalse(self._tx(self._torque_cmd_msg(sign * (120 + self.MAX_RATE_UP + 1))))
+
+  # Known bugs. Frames are 10 ms apart, as openpilot sends them.
+  FRAME_US = 10000
+
+  def _tx_frame(self, t, torque, steer_req=1):
+    self.safety.set_timer(t)
+    return self._tx(self._torque_cmd_msg(torque, steer_req))
+
+  def test_reengage_after_blocked_frame(self):
+    # A frame blocked after the brake press (one openpilot sent before it saw the brake) must not leave the rate
+    # limits in a state where re-engaging mid-winddown, still above MAX_RT_DELTA, is blocked indefinitely.
+    self._rx(self._speed_msg(100))
+    self._rx(self._user_brake_msg(False))
+    self._engage_with_torque(800)
+    self._rx(self._user_brake_msg(True))
+    t = self.FRAME_US
+    self.assertFalse(self._tx_frame(t, 812))
+    for torque in (800, 788, 776, 764):
+      t += self.FRAME_US
+      self.assertTrue(self._tx_frame(t, torque))
+    self._rx(self._user_brake_msg(False))
     self.safety.set_controls_allowed(True)
-    # rate limits continue from the last winddown frame
-    self.assertTrue(self._tx(self._torque_cmd_msg(108 + self.MAX_RATE_UP)))
-    self.assertFalse(self._tx(self._torque_cmd_msg(120 + self.MAX_RATE_UP + 1)))
+    # openpilot ramps back up from its last torque
+    for torque in (776, 788, 800, 800, 800):
+      t += self.FRAME_US
+      self.assertTrue(self._tx_frame(t, torque), f"{torque=}")
+
+  def test_winddown_state_expires(self):
+    # The winddown must not leave rate limit state behind: after openpilot goes silent, re-engaging must start
+    # from zero torque, not continue from the last winddown frame.
+    self._engage_with_torque(800)
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx_frame(self.FRAME_US, 800))
+    self.safety.set_controls_allowed(True)
+    t = 5_000_000
+    self.assertFalse(self._tx_frame(t, 800))
+    self.assertTrue(self._tx_frame(t + self.FRAME_US, self.MAX_RATE_UP))
+
+  WINDDOWN_SLACK_FRAMES = 5  # frames of delay tolerated before torque must fall
+
+  def test_winddown_ramps_down(self):
+    # After a disengage, torque must keep falling at MAX_RATE_DOWN per frame, not hold
+    for sign in (1, -1):
+      self._reset_safety_hooks()
+      self.safety.init_tests()
+      self._engage_with_torque(sign * 1200)
+      self.safety.set_controls_allowed(False)
+      # it may hold within the slack (openpilot may not have seen the disengage yet, or be late), then not
+      for frame in range(1, self.WINDDOWN_SLACK_FRAMES + 1):
+        self.assertTrue(self._tx_frame(frame * self.FRAME_US, sign * 1200), f"{frame=}")
+      self.assertFalse(self._tx_frame((self.WINDDOWN_SLACK_FRAMES + 1) * self.FRAME_US, sign * 1200))
+
+      # the full ramp is allowed, down to zero within about a second
+      self._reset_safety_hooks()
+      self.safety.init_tests()
+      self._engage_with_torque(sign * 1200)
+      self.safety.set_controls_allowed(False)
+      for frame, torque in enumerate(range(1188, 0, -self.MAX_RATE_DOWN), start=1):
+        self.assertTrue(self._tx_frame(frame * self.FRAME_US, sign * torque), f"{torque=}")
+
+  def test_lka_command_once_per_lka_command_2(self):
+    # Each allowed LKA_COMMAND_2 allows one LKA_COMMAND copy, so repeating a copy can't keep torque applied after
+    # openpilot stops sending LKA_COMMAND_2.
+    self._engage_with_torque(120)
+    self.assertTrue(self._tx(self._torque_cmd_1_msg(30)))
+    self.assertFalse(self._tx(self._torque_cmd_1_msg(30)))
+    self.safety.set_controls_allowed(False)
+    for _ in range(10):
+      self.assertFalse(self._tx(self._torque_cmd_1_msg(30)))
 
   def test_buttons(self):
     for controls_allowed in (True, False):

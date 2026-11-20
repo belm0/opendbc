@@ -15,27 +15,35 @@
 
 static uint8_t fca_giorgio_crc8_lut_j1850[256];  // Static lookup table for CRC8 SAE J1850
 
-// Last LKA_COMMAND_2 allowed by the tx hook. LKA_COMMAND must mirror it at 1/4 scale.
-static int fca_giorgio_lka_2_torque_last = 0;
-static bool fca_giorgio_lka_2_steer_req_last = false;
-
 // Torque winddown after controls are lost (e.g. brake press). Cutting torque to zero in one frame is suspected of
-// latching EPS LKA_FAULT, and stock LKA always ramps down. After a disengage, allow torque that never grows in
-// magnitude or changes sign, with LKA_ACTIVE set, for a limited time. Like volkswagen_meb's steer power winddown.
-#define FCA_GIORGIO_WINDDOWN_MAX_US 1500000U  // STEER_MAX at 12/frame takes 1 s
-#define FCA_GIORGIO_WINDDOWN_MAX_GAP_US 50000U  // longest gap since the last allowed frame (blocked frames don't count)
-static int fca_giorgio_winddown_torque = 0;  // torque the EPS last received; 0 when winddown isn't possible
-static uint32_t fca_giorgio_ts_lka_last = 0;  // time of the last allowed LKA_COMMAND_2
-static uint32_t fca_giorgio_ts_controls_last = 0;  // time of the last allowed LKA_COMMAND_2 while controls were allowed
+// latching EPS LKA_FAULT, and stock LKA always ramps down. After a disengage, allow torque with LKA_ACTIVE set that
+// never grows in magnitude or changes sign, and stays under a limit that falls at FCA_GIORGIO_MAX_RATE_DOWN per
+// frame from the last torque allowed while engaged. The limit depends only on time, so it ends by itself.
+#define FCA_GIORGIO_MAX_RATE_DOWN 12
+#define FCA_GIORGIO_FRAME_US 10000U  // LKA_COMMAND_2 is sent at 100 Hz
+#define FCA_GIORGIO_WINDDOWN_SLACK_FRAMES 5  // frames of delay tolerated before the limit starts falling
+
+// torque winddown: the last LKA_COMMAND_2 torque allowed while engaged and when, and the last allowed since (0 when
+// there's no winddown)
+static int fca_giorgio_engaged_torque = 0;
+static uint32_t fca_giorgio_ts_engaged = 0;
+static int fca_giorgio_winddown_torque = 0;
+static bool fca_giorgio_in_winddown = false;  // the last allowed LKA_COMMAND_2 was a winddown frame
+// LKA_COMMAND: one 1/4 scale copy of the last LKA_COMMAND_2 may be sent
+static bool fca_giorgio_lka_copy_pending = false;
+static int fca_giorgio_lka_copy_torque = 0;
+static bool fca_giorgio_lka_copy_steer_req = false;
 
 static safety_config fca_giorgio_init(uint16_t param) {
   SAFETY_UNUSED(param);
 
-  fca_giorgio_lka_2_torque_last = 0;
-  fca_giorgio_lka_2_steer_req_last = false;
+  fca_giorgio_engaged_torque = 0;
+  fca_giorgio_ts_engaged = 0;
   fca_giorgio_winddown_torque = 0;
-  fca_giorgio_ts_lka_last = 0;
-  fca_giorgio_ts_controls_last = 0;
+  fca_giorgio_in_winddown = false;
+  fca_giorgio_lka_copy_pending = false;
+  fca_giorgio_lka_copy_torque = 0;
+  fca_giorgio_lka_copy_steer_req = false;
 
   static const CanMsg FCA_GIORGIO_TX_MSGS[] = {
     {FCA_GIORGIO_LKA_COMMAND, 0, 4, .check_relay = true},
@@ -127,13 +135,22 @@ static void fca_giorgio_rx_hook(const CANPacket_t *msg) {
   }
 }
 
+// Winddown torque limit at time ts: falls from the last torque allowed while engaged, and reaches zero by itself
+static int fca_giorgio_winddown_limit(uint32_t ts) {
+  uint32_t frames = safety_get_ts_elapsed(ts, fca_giorgio_ts_engaged) / FCA_GIORGIO_FRAME_US;
+  int engaged = SAFETY_MAX(fca_giorgio_engaged_torque, -fca_giorgio_engaged_torque);
+  int limit = engaged - (FCA_GIORGIO_MAX_RATE_DOWN * ((int)frames - FCA_GIORGIO_WINDDOWN_SLACK_FRAMES));
+  return SAFETY_MAX(SAFETY_MIN(limit, engaged), 0);
+}
+
 static bool fca_giorgio_winddown_allowed(int desired_torque, bool steer_req, uint32_t ts) {
-  bool allowed = !controls_allowed && steer_req && (desired_torque != 0) && (fca_giorgio_winddown_torque != 0);
-  // same sign, magnitude not growing
-  allowed = allowed && ((desired_torque > 0) == (fca_giorgio_winddown_torque > 0));
-  allowed = allowed && (SAFETY_ABS(desired_torque) <= SAFETY_ABS(fca_giorgio_winddown_torque));
-  allowed = allowed && (safety_get_ts_elapsed(ts, fca_giorgio_ts_lka_last) <= FCA_GIORGIO_WINDDOWN_MAX_GAP_US);
-  allowed = allowed && (safety_get_ts_elapsed(ts, fca_giorgio_ts_controls_last) <= FCA_GIORGIO_WINDDOWN_MAX_US);
+  int last = fca_giorgio_winddown_torque;
+  bool allowed = !controls_allowed && steer_req && (desired_torque != 0) && (last != 0);
+  // same sign, magnitude not growing, and under the falling limit
+  allowed = allowed && ((desired_torque > 0) == (last > 0));
+  allowed = allowed && (SAFETY_MAX(desired_torque, -desired_torque) <= SAFETY_MAX(last, -last));
+  int limit = fca_giorgio_winddown_limit(ts);
+  allowed = allowed && !safety_max_limit_check(desired_torque, limit, -limit);
   return allowed;
 }
 
@@ -143,7 +160,7 @@ static bool fca_giorgio_tx_hook(const CANPacket_t *msg) {
     .max_torque = 1200,
     .max_rt_delta = 448,
     .max_rate_up = 12,
-    .max_rate_down = 12,
+    .max_rate_down = FCA_GIORGIO_MAX_RATE_DOWN,
     .driver_torque_allowance = 80,
     .driver_torque_multiplier = 8,
     // use TorqueMotorLimited if we can find EPS torque or some EPS limit signal?
@@ -163,45 +180,60 @@ static bool fca_giorgio_tx_hook(const CANPacket_t *msg) {
     bool allowed;
     if (fca_giorgio_winddown_allowed(desired_torque, steer_req, ts)) {
       allowed = true;
-      // re-engaging mid-winddown continues the rate limits from here
-      desired_torque_last = desired_torque;
+      fca_giorgio_winddown_torque = desired_torque;
+      fca_giorgio_in_winddown = true;
     } else {
+      if (controls_allowed && fca_giorgio_in_winddown) {
+        // Re-engaging mid-winddown: the rate limits continue from the last winddown torque. The falling limit caps
+        // it, so this can't carry torque over from a winddown that has already ended.
+        int limit = fca_giorgio_winddown_limit(ts);
+        int seed = SAFETY_MAX(SAFETY_MIN(fca_giorgio_winddown_torque, limit), -limit);
+        desired_torque_last = seed;
+        rt_torque_last = seed;
+        ts_torque_check_last = ts;
+      }
+      fca_giorgio_in_winddown = false;
+
       allowed = !steer_torque_cmd_checks(desired_torque, steer_req, FCA_GIORGIO_STEERING_LIMITS);
-      if (!allowed && controls_allowed) {
-        // no winddown after a violation; a frame blocked after controls are lost (e.g. one openpilot sent before
-        // it saw the brake) doesn't end the winddown
-        fca_giorgio_winddown_torque = 0;
+      if (controls_allowed) {
+        // the winddown starts from the last torque allowed while engaged; none after a violation
+        fca_giorgio_engaged_torque = allowed ? desired_torque : 0;
+        fca_giorgio_winddown_torque = fca_giorgio_engaged_torque;
+        fca_giorgio_ts_engaged = ts;
+      } else {
+        // an allowed frame outside the winddown (zero torque) ends it. A blocked frame (e.g. one openpilot sent
+        // before it saw the brake) doesn't.
+        if (allowed) {
+          fca_giorgio_winddown_torque = 0;
+        }
       }
     }
 
-    if (allowed) {
-      fca_giorgio_lka_2_torque_last = desired_torque;
-      fca_giorgio_lka_2_steer_req_last = steer_req;
-      fca_giorgio_winddown_torque = desired_torque;
-      fca_giorgio_ts_lka_last = ts;
-      if (controls_allowed) {
-        fca_giorgio_ts_controls_last = ts;
-      }
-    } else {
+    // LKA_COMMAND may carry one copy of this frame. After a blocked frame, only zero torque.
+    fca_giorgio_lka_copy_pending = true;
+    fca_giorgio_lka_copy_torque = allowed ? desired_torque : 0;
+    fca_giorgio_lka_copy_steer_req = allowed && steer_req;
+    if (!allowed) {
       tx = false;
-      fca_giorgio_lka_2_torque_last = 0;
-      fca_giorgio_lka_2_steer_req_last = false;
     }
   }
 
   // LKA_COMMAND is a 1/4 scale copy of LKA_COMMAND_2. The EPS is suspected to listen only to LKA_COMMAND_2: it
   // engaged and steered with LKA_COMMAND_2 alone, and stock sends LKA_COMMAND one frame later as a rounded copy
-  // of LKA_COMMAND_2 / 4. Rather than running the shared torque rate-limit state twice per frame, only allow a
-  // rounded copy of the last allowed LKA_COMMAND_2 (which openpilot sends first each frame). Either rounding
-  // direction is allowed. After a blocked LKA_COMMAND_2, only zero torque is allowed.
+  // of LKA_COMMAND_2 / 4. Rather than running the shared torque rate-limit state twice per frame, allow one
+  // rounded copy (either direction) of each LKA_COMMAND_2, which openpilot sends first each frame.
   if (msg->addr == FCA_GIORGIO_LKA_COMMAND) {
     // Signal: LKA_COMMAND.LKA_TORQUE
     int desired_torque = ((msg->data[0] << 3) | (msg->data[1] >> 5)) - 1024U;
     // Signal: LKA_COMMAND.LKA_ACTIVE
     bool steer_req = GET_BIT(msg, 12U);
 
-    int rounding_error = (desired_torque * 4) - fca_giorgio_lka_2_torque_last;
-    if ((rounding_error > 2) || (rounding_error < -2) || (steer_req != fca_giorgio_lka_2_steer_req_last)) {
+    int rounding_error = (desired_torque * 4) - fca_giorgio_lka_copy_torque;
+    bool is_copy = fca_giorgio_lka_copy_pending && !safety_max_limit_check(rounding_error, 2, -2) &&
+                   (steer_req == fca_giorgio_lka_copy_steer_req);
+    if (is_copy) {
+      fca_giorgio_lka_copy_pending = false;
+    } else {
       tx = false;
     }
   }
