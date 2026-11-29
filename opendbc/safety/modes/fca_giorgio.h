@@ -237,11 +237,13 @@ static bool fca_giorgio_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // FORCE CANCEL: only the cancel button press is allowed
+  // FORCE CANCEL: only cancel, or resume while controls are allowed
   if (msg->addr == FCA_GIORGIO_ACC_BUTTON) {
-    // Signal: ACC_BUTTON.CANCEL, with no other button and the constant bits as sent by the car
-    const bool is_cancel = (msg->data[0] == 0x80U) && ((msg->data[1] & 0xF0U) == 0x30U);
-    if (!is_cancel) {
+    // Signals: ACC_BUTTON.CANCEL, ACC_BUTTON.RESUME, with no other button and the constant bits as sent by the car
+    const bool constant_bits = (msg->data[1] & 0xF0U) == 0x30U;
+    const bool is_cancel = (msg->data[0] == 0x80U) && constant_bits;
+    const bool is_resume = (msg->data[0] == 0x08U) && constant_bits;
+    if (!(is_cancel || (is_resume && controls_allowed))) {
       tx = false;
     }
   }
