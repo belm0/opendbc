@@ -39,6 +39,8 @@ def get_vin(can_recv, can_send, buses, timeout=0.1, retry=2):
         (StdQueries.KWP_VIN_REQUEST, StdQueries.KWP_VIN_RESPONSE, (0,), [0x797], None, 0x3),  # Nissan Leaf VCM
         (StdQueries.UDS_VIN_REQUEST, StdQueries.UDS_VIN_RESPONSE, (0,), [0x74f], None, 0x6a),  # Volkswagen fwdCamera
         (StdQueries.UDS_VIN_REQUEST, StdQueries.UDS_VIN_RESPONSE, (0,), [0x733], None, 0x40),  # Rivian EPAS
+        # TODO: temporary test, ProMaster EPS, ABS, camera, SRS
+        (StdQueries.UDS_VIN_REQUEST, StdQueries.UDS_VIN_RESPONSE, (0,), [0x18da30f1, 0x18da28f1, 0x18da31f1, 0x18dac0f1], None, 0x8),
       ):
         if bus not in valid_buses:
           continue
