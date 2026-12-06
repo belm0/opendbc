@@ -84,6 +84,8 @@ class CAR(Platforms):
     [FcaGiorgioCarDocs("Ram ProMaster 2022-26")],
     # 136" wheelbase. Other wheelbases are left to paramsd, which should learn about
     # steerRatio * 159 / 136 for a 159" (~20.5).
+    # TODO: decode the wheelbase from the VIN (position 7) and use it for the wheelbase and steerRatio defaults;
+    #   needs the VIN passed to _get_params
     FcaGiorgioCarSpecs(wheelbase=3.45),
   )
 
